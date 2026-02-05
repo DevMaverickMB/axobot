@@ -21,8 +21,9 @@ The system uses a **tripartite architecture**:
 | **Widget** | React 18, TypeScript, Vite, Shadow DOM |
 | **Dashboard** | Next.js 14, React, TailwindCSS |
 | **Database** | PostgreSQL, Redis |
-| **Vector DB** | Pinecone |
-| **AI/LLM** | OpenAI GPT-4, LangChain, LangGraph |
+| **Vector DB** | ChromaDB (local, free) |
+| **AI/LLM** | Google Gemini 2.0, OpenRouter, NVIDIA NIM, LangChain, LangGraph |
+| **Embeddings** | sentence-transformers (local, free) |
 
 ## Quick Start
 
@@ -31,8 +32,11 @@ The system uses a **tripartite architecture**:
 - Node.js 20+
 - Python 3.11+
 - Docker & Docker Compose
-- OpenAI API Key
-- Pinecone API Key
+- **One of the following LLM API keys:**
+  - Google AI Studio API Key (Gemini 2.0 Flash - free tier available)
+  - OpenRouter API Key
+  - NVIDIA NIM API Key
+- ChromaDB runs locally (no API key needed)
 
 ### 1. Clone and Setup
 

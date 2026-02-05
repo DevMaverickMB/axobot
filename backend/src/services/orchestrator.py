@@ -1,6 +1,7 @@
 """
 Conversation Orchestrator
 Main AI pipeline using LangGraph for state management.
+Supports true LLM streaming for real-time token delivery.
 """
 
 from typing import AsyncGenerator, Optional, TypedDict, Literal
@@ -8,6 +9,7 @@ import uuid
 import json
 import re
 from datetime import datetime
+import asyncio
 
 from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
 from langgraph.graph import StateGraph, END
@@ -41,6 +43,8 @@ class ConversationState(TypedDict):
     messages: list
     metadata: dict
     pending_confirmation: Optional[dict]
+    # Flag to indicate streaming should be used for generation
+    use_streaming: bool
 
 
 # --- Graph Nodes ---
@@ -187,66 +191,30 @@ def check_relevance(state: ConversationState) -> str:
     return "not_relevant"
 
 
-async def generate_response(state: ConversationState) -> ConversationState:
-    """Generate response using RAG."""
-    llm = get_llm(model_type="pro", streaming=True)
-
-    # Build context from retrieved docs
-    context = "\n\n".join([
-        f"Source: {doc.get('title', 'Unknown')} ({doc.get('url', '')})\n{doc.get('content', '')}"
-        for doc in state["retrieved_docs"]
-    ])
-
-    system_prompt = """You are a helpful AI assistant. Answer the user's question based on the provided context.
-
-RULES:
-1. Only use information from the provided context
-2. If the answer is not in the context, say "I don't have that information"
-3. Be concise and helpful
-4. Cite sources using [Source Title](url) format when referencing specific information
-
-CONTEXT:
-{context}
-""".format(context=context)
-
-    messages = [
-        SystemMessage(content=system_prompt),
-        *[
-            HumanMessage(content=m["content"]) if m["role"] == "user"
-            else AIMessage(content=m["content"])
-            for m in state.get("messages", [])[-6:]
-        ],
-        HumanMessage(content=state["user_message"]),
-    ]
-
-    response = await llm.ainvoke(messages)
-    state["response"] = response.content
-
-    # Extract sources
+async def prepare_rag_response(state: ConversationState) -> ConversationState:
+    """
+    Prepare for RAG response generation.
+    Actual streaming generation happens outside the graph.
+    """
+    # Extract sources for later use
     state["sources"] = [
         {"title": doc.get("title"), "url": doc.get("url"), "snippet": doc.get("content", "")[:200]}
         for doc in state["retrieved_docs"][:3]
     ]
+
+    # Mark that we need streaming generation
+    state["use_streaming"] = True
+    state["response"] = "__STREAM_RAG__"  # Placeholder indicating streaming needed
 
     return state
 
 
 async def direct_response(state: ConversationState) -> ConversationState:
     """Generate direct response without RAG (for greetings, clarifications)."""
-    llm = get_llm(model_type="fast", temperature=0.7)
-
-    intent = state.get("intent", "unknown")
-
-    if intent == "greeting":
-        prompt = "Respond to this greeting in a friendly, professional manner: " + state["user_message"]
-    elif intent == "clarification":
-        prompt = "The user's question is unclear. Politely ask for clarification: " + state["user_message"]
-    else:
-        prompt = "I couldn't find relevant information in my knowledge base. Apologize and offer to help differently."
-
-    response = await llm.ainvoke([HumanMessage(content=prompt)])
-    state["response"] = response.content
+    # For direct responses, we also use streaming
     state["sources"] = []
+    state["use_streaming"] = True
+    state["response"] = "__STREAM_DIRECT__"  # Placeholder indicating streaming needed
 
     return state
 
@@ -270,6 +238,7 @@ async def execute_tool(state: ConversationState) -> ConversationState:
         # No tools configured - provide helpful response
         state["response"] = "I'd be happy to help you with that. Could you please provide your email address so our team can follow up with you?"
         state["sources"] = []
+        state["use_streaming"] = False
         return state
 
     # Use LLM to determine which tool to use and extract parameters
@@ -327,6 +296,7 @@ JSON response:"""
             state["response"] = f"I'd be happy to help with that! Could you please provide your {missing_str}?"
             state["sources"] = []
             state["tool_calls"] = [{"tool": tool_name, "status": "awaiting_info", "missing": missing_info}]
+            state["use_streaming"] = False
             return state
 
         # Execute the tool
@@ -351,11 +321,13 @@ JSON response:"""
 
         state["sources"] = []
         state["tool_calls"] = [{"tool": tool_name, "parameters": parameters, "success": result.success}]
+        state["use_streaming"] = False
 
     except Exception as e:
         logger.error("Tool execution failed", error=str(e))
         state["response"] = "I'd be happy to help you with that. Could you please provide your email address so our team can follow up with you?"
         state["sources"] = []
+        state["use_streaming"] = False
 
     return state
 
@@ -372,7 +344,7 @@ def create_conversation_graph() -> StateGraph:
     graph.add_node("classify_intent", classify_intent)
     graph.add_node("retrieve_docs", retrieve_docs)
     graph.add_node("grade_relevance", grade_relevance)
-    graph.add_node("generate_response", generate_response)
+    graph.add_node("prepare_rag_response", prepare_rag_response)
     graph.add_node("execute_tool", execute_tool)
     graph.add_node("direct_response", direct_response)
 
@@ -397,16 +369,83 @@ def create_conversation_graph() -> StateGraph:
         "grade_relevance",
         check_relevance,
         {
-            "relevant": "generate_response",
+            "relevant": "prepare_rag_response",
             "not_relevant": "direct_response"
         }
     )
 
-    graph.add_edge("generate_response", END)
+    graph.add_edge("prepare_rag_response", END)
     graph.add_edge("execute_tool", END)
     graph.add_edge("direct_response", END)
 
     return graph.compile()
+
+
+# --- Streaming Generation Functions ---
+
+async def stream_rag_response(
+    state: ConversationState,
+) -> AsyncGenerator[str, None]:
+    """
+    Stream RAG response tokens directly from LLM.
+    """
+    llm = get_llm(model_type="pro", streaming=True)
+
+    # Build context from retrieved docs
+    context = "\n\n".join([
+        f"Source: {doc.get('title', 'Unknown')} ({doc.get('url', '')})\n{doc.get('content', '')}"
+        for doc in state["retrieved_docs"]
+    ])
+
+    system_prompt = """You are a helpful AI assistant. Answer the user's question based on the provided context.
+
+RULES:
+1. Only use information from the provided context
+2. If the answer is not in the context, say "I don't have that information"
+3. Be concise and helpful
+4. Cite sources using [Source Title](url) format when referencing specific information
+
+CONTEXT:
+{context}
+""".format(context=context)
+
+    messages = [
+        SystemMessage(content=system_prompt),
+        *[
+            HumanMessage(content=m["content"]) if m["role"] == "user"
+            else AIMessage(content=m["content"])
+            for m in state.get("messages", [])[-6:]
+        ],
+        HumanMessage(content=state["user_message"]),
+    ]
+
+    # Use astream for true streaming
+    async for chunk in llm.astream(messages):
+        if hasattr(chunk, 'content') and chunk.content:
+            yield chunk.content
+
+
+async def stream_direct_response(
+    state: ConversationState,
+) -> AsyncGenerator[str, None]:
+    """
+    Stream direct response tokens (greetings, clarifications, fallbacks).
+    """
+    llm = get_llm(model_type="fast", streaming=True, temperature=0.7)
+
+    intent = state.get("intent", "unknown")
+
+    if intent == "greeting":
+        prompt = "Respond to this greeting in a friendly, professional manner: " + state["user_message"]
+    elif intent == "clarification":
+        prompt = "The user's question is unclear. Politely ask for clarification: " + state["user_message"]
+    else:
+        prompt = "I couldn't find relevant information in my knowledge base. Apologize and offer to help differently: " + state["user_message"]
+
+    # Use astream for true streaming
+    async for chunk in llm.astream([HumanMessage(content=prompt)]):
+        if hasattr(chunk, 'content') and chunk.content:
+            yield chunk.content
 
 
 # --- Message Persistence ---
@@ -519,13 +558,14 @@ async def process_message(
         "messages": [],
         "metadata": metadata or {},
         "pending_confirmation": None,
+        "use_streaming": False,
     }
 
     try:
         # Yield status update
         yield {"type": "typing", "payload": {"status": "thinking"}}
 
-        # Run the graph
+        # Run the graph (routing and preparation)
         graph = create_conversation_graph()
         result = await graph.ainvoke(state)
 
@@ -540,15 +580,32 @@ async def process_message(
                     }
                 }
 
-        # Stream response tokens (simulated for now - real streaming needs custom implementation)
-        response = result.get("response", "")
-        words = response.split()
+        # Handle streaming or non-streaming response
+        full_response = ""
 
-        for i, word in enumerate(words):
-            yield {
-                "type": "token",
-                "payload": {"content": word + (" " if i < len(words) - 1 else "")}
-            }
+        if result.get("use_streaming"):
+            # True LLM streaming
+            yield {"type": "typing", "payload": {"status": "generating"}}
+
+            if result.get("response") == "__STREAM_RAG__":
+                # Stream RAG response
+                async for token in stream_rag_response(result):
+                    full_response += token
+                    yield {"type": "token", "payload": {"content": token}}
+            elif result.get("response") == "__STREAM_DIRECT__":
+                # Stream direct response
+                async for token in stream_direct_response(result):
+                    full_response += token
+                    yield {"type": "token", "payload": {"content": token}}
+        else:
+            # Non-streaming response (e.g., tool execution results)
+            full_response = result.get("response", "")
+            # Yield tokens with small delay for smooth display
+            words = full_response.split()
+            for i, word in enumerate(words):
+                token = word + (" " if i < len(words) - 1 else "")
+                yield {"type": "token", "payload": {"content": token}}
+                await asyncio.sleep(0.02)  # Small delay for smoother display
 
         # Calculate latency
         latency_ms = int((time.time() - start_time) * 1000)
@@ -562,7 +619,7 @@ async def process_message(
             session_id=session_id,
             conversation_id=conversation_id,
             user_message=user_message,
-            assistant_response=response,
+            assistant_response=full_response,
             sources=result.get("sources", []),
             tool_calls=result.get("tool_calls", []),
             latency_ms=latency_ms,
@@ -573,7 +630,7 @@ async def process_message(
 
         messages = result.get("messages", [])
         messages.append({"role": "user", "content": user_message})
-        messages.append({"role": "assistant", "content": response})
+        messages.append({"role": "assistant", "content": full_response})
         await conversation_cache.set(
             f"{conversation_id}:messages",
             json.dumps(messages[-20:]),  # Keep last 20 messages

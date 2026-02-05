@@ -13,7 +13,7 @@ import structlog
 from src.core.config import settings
 from src.core.database import init_db, close_db
 from src.core.redis import init_redis, close_redis
-from src.api import auth, chat, knowledge, tools, analytics, health
+from src.api import auth, chat, knowledge, tools, analytics, health, dashboard
 
 
 # Configure structured logging
@@ -96,6 +96,7 @@ app.include_router(chat.router, prefix="/v1/chat", tags=["Chat"])
 app.include_router(knowledge.router, prefix="/v1/knowledge", tags=["Knowledge Base"])
 app.include_router(tools.router, prefix="/v1/tools", tags=["Tools & Actions"])
 app.include_router(analytics.router, prefix="/v1/analytics", tags=["Analytics"])
+app.include_router(dashboard.router, prefix="/v1/dashboard", tags=["Dashboard"])
 
 
 @app.get("/")

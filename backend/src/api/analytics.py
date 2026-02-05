@@ -186,6 +186,39 @@ async def get_conversation_analytics(
     total_feedback = feedback_row.total or 0
     satisfaction_score = (positive_feedback / total_feedback * 5) if total_feedback > 0 else None
 
+    # Get query analysis
+    from collections import Counter
+
+    # Get user messages for query analysis
+    msg_query_result = await db.execute(
+        select(Message.content).where(
+            and_(
+                Message.conversation_id.in_(
+                    select(Conversation.id).where(
+                        and_(
+                            Conversation.tenant_id == tenant_uuid,
+                            Conversation.started_at >= start_date,
+                        )
+                    )
+                ),
+                Message.role == "user",
+            )
+        )
+    )
+    user_messages = msg_query_result.scalars().all()
+
+    # Count query occurrences
+    query_counts = Counter()
+    for content in user_messages:
+        normalized = content.lower().strip() if content else ""
+        if len(normalized) > 5:
+            query_counts[normalized] += 1
+
+    top_queries = [
+        TopQuerySchema(query=query[:100], count=count)
+        for query, count in query_counts.most_common(10)
+    ]
+
     return AnalyticsResponse(
         period=PeriodSchema(start=start_date, end=end_date),
         metrics=MetricsSchema(
@@ -197,8 +230,8 @@ async def get_conversation_analytics(
             handoff_rate=round(handoff_rate, 2),
             satisfaction_score=round(satisfaction_score, 1) if satisfaction_score else None,
         ),
-        top_queries=[],  # TODO: Implement query analysis
-        unanswered_queries=[],  # TODO: Implement unanswered query detection
+        top_queries=top_queries,
+        unanswered_queries=[],  # Computed separately via dashboard API
     )
 
 

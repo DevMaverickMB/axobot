@@ -81,22 +81,37 @@ class ConnectionManager:
 
     def __init__(self):
         self.active_connections: dict[str, dict[str, WebSocket]] = {}
+        self.cancellation_flags: dict[str, bool] = {}  # Track cancellation requests
 
     async def connect(self, websocket: WebSocket, tenant_id: str, session_id: str):
         await websocket.accept()
         if tenant_id not in self.active_connections:
             self.active_connections[tenant_id] = {}
         self.active_connections[tenant_id][session_id] = websocket
+        self.cancellation_flags[session_id] = False
 
     def disconnect(self, tenant_id: str, session_id: str):
         if tenant_id in self.active_connections:
             self.active_connections[tenant_id].pop(session_id, None)
+        self.cancellation_flags.pop(session_id, None)
 
     async def send_message(self, tenant_id: str, session_id: str, message: dict):
         if tenant_id in self.active_connections:
             ws = self.active_connections[tenant_id].get(session_id)
             if ws:
                 await ws.send_json(message)
+
+    def request_cancellation(self, session_id: str):
+        """Request cancellation of ongoing generation for a session."""
+        self.cancellation_flags[session_id] = True
+
+    def is_cancelled(self, session_id: str) -> bool:
+        """Check if generation should be cancelled for a session."""
+        return self.cancellation_flags.get(session_id, False)
+
+    def reset_cancellation(self, session_id: str):
+        """Reset cancellation flag after generation completes."""
+        self.cancellation_flags[session_id] = False
 
 
 manager = ConnectionManager()
@@ -143,8 +158,13 @@ async def websocket_chat(
                     data.get("payload", {}),
                 )
             elif msg_type == "stop_generation":
-                # TODO: Implement generation cancellation
-                pass
+                # Request cancellation of ongoing generation
+                manager.request_cancellation(session_id)
+                logger.info("Generation cancellation requested", session_id=session_id)
+                await websocket.send_json({
+                    "type": "generation_cancelled",
+                    "payload": {"message": "Generation stopped by user"}
+                })
             elif msg_type == "typing_indicator":
                 # Acknowledge typing
                 pass
@@ -181,6 +201,9 @@ async def handle_user_message(
         return
 
     try:
+        # Reset cancellation flag before starting
+        manager.reset_cancellation(session_id)
+
         # Send typing indicator
         await websocket.send_json({"type": "typing", "payload": {"status": "thinking"}})
 
@@ -192,6 +215,15 @@ async def handle_user_message(
             user_message=content,
             metadata=payload.get("metadata", {}),
         ):
+            # Check for cancellation
+            if manager.is_cancelled(session_id):
+                logger.info("Generation cancelled mid-stream", session_id=session_id)
+                await websocket.send_json({
+                    "type": "generation_cancelled",
+                    "payload": {"message": "Generation stopped by user"}
+                })
+                break
+
             await websocket.send_json(event)
 
     except Exception as e:
@@ -200,6 +232,9 @@ async def handle_user_message(
             "type": "error",
             "payload": {"error_code": "processing_error", "message": "Failed to process message"}
         })
+    finally:
+        # Reset cancellation flag after processing
+        manager.reset_cancellation(session_id)
 
 
 # --- REST Endpoints (Fallback) ---
@@ -207,14 +242,72 @@ async def handle_user_message(
 @router.post("/message", response_model=MessageResponse)
 async def send_message(
     request: MessageRequest,
-    # session: Session = Depends(get_current_session),
+    token: str = Query(..., description="Session JWT token"),
     db: AsyncSession = Depends(get_db),
 ):
     """
     Send a message and get a response (non-streaming fallback).
+    For environments that don't support WebSocket (e.g., some proxies, older browsers).
     """
-    # TODO: Implement non-streaming version
-    raise HTTPException(status_code=501, detail="Use WebSocket endpoint for chat")
+    from src.services.orchestrator import process_message
+    import traceback
+
+    # Verify token
+    try:
+        payload = verify_session_token(token)
+        session_id = payload["session_id"]
+        tenant_id = payload["tenant_id"]
+    except HTTPException as e:
+        raise HTTPException(status_code=401, detail="Invalid token")
+
+    logger.info("REST message request", content=request.content[:50], tenant_id=tenant_id, session_id=session_id)
+
+    if not request.content.strip():
+        raise HTTPException(status_code=400, detail="Message cannot be empty")
+
+    try:
+        # Collect all events from the streaming orchestrator
+        full_content = ""
+        sources = []
+        message_id = None
+        conversation_id_result = request.conversation_id
+
+        async for event in process_message(
+            tenant_id=tenant_id,
+            session_id=session_id,
+            conversation_id=request.conversation_id,
+            user_message=request.content,
+            metadata=request.metadata or {},
+        ):
+            event_type = event.get("type")
+            payload = event.get("payload", {})
+
+            if event_type == "token":
+                # Accumulate tokens
+                full_content += payload.get("content", "")
+            elif event_type == "message_complete":
+                # Final event with metadata
+                message_id = payload.get("message_id")
+                sources = payload.get("sources", [])
+                conversation_id_result = payload.get("conversation_id", conversation_id_result)
+            elif event_type == "error":
+                raise HTTPException(status_code=500, detail=payload.get("message", "Processing error"))
+
+        if not message_id:
+            raise HTTPException(status_code=500, detail="Failed to generate response")
+
+        return MessageResponse(
+            message_id=message_id,
+            content=full_content,
+            sources=[SourceSchema(**src) for src in sources],
+            conversation_id=conversation_id_result,
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error("Error in REST message endpoint", error=str(e), traceback=traceback.format_exc())
+        raise HTTPException(status_code=500, detail="Failed to process message")
 
 
 @router.get("/conversations", response_model=List[ConversationSchema])
