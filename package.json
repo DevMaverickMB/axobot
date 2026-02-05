@@ -1,0 +1,40 @@
+{
+  "name": "axobot-ai-assistant",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Production-grade embeddable AI assistant platform",
+  "workspaces": [
+    "widget",
+    "dashboard",
+    "shared"
+  ],
+  "scripts": {
+    "dev": "concurrently \"npm run dev:backend\" \"npm run dev:widget\" \"npm run dev:dashboard\"",
+    "dev:backend": "cd backend && python -m uvicorn src.main:app --reload --host 0.0.0.0 --port 8000",
+    "dev:widget": "cd widget && npm run dev",
+    "dev:dashboard": "cd dashboard && npm run dev",
+    "build": "npm run build:widget && npm run build:dashboard",
+    "build:widget": "cd widget && npm run build",
+    "build:dashboard": "cd dashboard && npm run build",
+    "test": "npm run test:backend && npm run test:widget && npm run test:dashboard",
+    "test:backend": "cd backend && pytest",
+    "test:widget": "cd widget && npm run test",
+    "test:dashboard": "cd dashboard && npm run test",
+    "lint": "npm run lint:backend && npm run lint:widget && npm run lint:dashboard",
+    "lint:backend": "cd backend && ruff check src",
+    "lint:widget": "cd widget && npm run lint",
+    "lint:dashboard": "cd dashboard && npm run lint",
+    "docker:up": "docker-compose up -d",
+    "docker:down": "docker-compose down",
+    "docker:logs": "docker-compose logs -f",
+    "db:migrate": "cd backend && alembic upgrade head",
+    "db:rollback": "cd backend && alembic downgrade -1"
+  },
+  "devDependencies": {
+    "concurrently": "^8.2.2"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "npm": ">=10.0.0"
+  }
+}

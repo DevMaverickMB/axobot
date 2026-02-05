@@ -1,0 +1,21 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(npm install)",
+      "Bash(python:*)",
+      "Bash(./venv/Scripts/pip:*)",
+      "Bash(./venv/Scripts/python.exe -m pip:*)",
+      "Bash(dir:*)",
+      "Bash(findstr:*)",
+      "Bash(venvScriptspython scripts/seed_dev.py)",
+      "Bash(.venvScriptspython.exe scriptsseed_dev.py)",
+      "Bash(./venv/Scripts/python.exe:*)",
+      "Bash(where:*)",
+      "Bash(docker-compose logs:*)",
+      "Bash(docker-compose down:*)",
+      "Bash(docker-compose up:*)",
+      "Bash(docker-compose exec:*)",
+      "Bash(docker-compose restart:*)"
+    ]
+  }
+}
